@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+env/
+venv/
+
+# IDE
+.vscode/
+.idea/
+
+# Tests/cache
+.pytest_cache/
+.ipynb_checkpoints/
+
+# Outputs & runtime artifacts
+out/
+crops/
+init_tags.json
+roi.json
+state.json
+video_meta.json
+*.log
+
+# Large media (prefer LFS if you really need to keep samples)
+*.mp4
+*.mov
+*.avi
+*.mkv
+
+# OS
+.DS_Store
+Thumbs.db
+ByteTrack/

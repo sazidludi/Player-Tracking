@@ -1,0 +1,10 @@
+ultralytics==8.2.103
+opencv-python>=4.9.0
+numpy>=1.26
+scipy>=1.11
+filterpy>=1.4
+pandas>=2.2
+flask>=3.0
+itsdangerous>=2.2
+pytest>=8.0
+tqdm>=4.66
