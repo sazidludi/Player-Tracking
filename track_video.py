@@ -52,6 +52,8 @@ def load_state(path: Path):
 # ------------------------- Main -------------------------
 
 def main(args):
+    global cv2  # Fix for cv2 scope issue
+    
     out_dir = Path(args.out); out_dir.mkdir(parents=True, exist_ok=True)
     setup_logging(out_dir / "run.log")
 
@@ -140,7 +142,7 @@ def main(args):
 
     # Init tags (optional)
     init_frame, init_tags = None, None
-    if args.init_tags:
+    if args.init_tags and Path(args.init_tags).exists():
         try:
             init_tags = json.loads(Path(args.init_tags).read_text(encoding="utf-8"))
             assert isinstance(init_tags, dict) and isinstance(init_tags.get("frame"), int)
@@ -274,7 +276,6 @@ def main(args):
                         if (entry is None) or (score > entry[0]):
                             path = crops_dir / f"track_{tid}.jpg"
                             try:
-                                import cv2
                                 cv2.imwrite(str(path), crop)
                                 best_crop_score[tid] = (score, str(path))
                                 if len(best_crop_score) > 400:
@@ -318,6 +319,7 @@ if __name__ == "__main__":
     ap.add_argument("--out", default="out")
     ap.add_argument("--config", default="config.json")
     ap.add_argument("--model", default="")
+    ap.add_argument("--init_tags", type=str, default="")
     ap.add_argument("--conf", type=float, default=0.0)
     ap.add_argument("--det_iou", type=float, default=0.0)
     ap.add_argument("--iou", type=float, default=0.3)

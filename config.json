@@ -1,0 +1,17 @@
+{
+"model": "yolov8n.pt",
+"det_conf": 0.35,
+"det_iou": 0.5,
+"tracker": {
+"backend": "ocsort",
+"match_iou": 0.3,
+"max_age_sec": 0.8,
+"min_hits": 3,
+"dir_cos_min": 0.2,
+"max_speed_px_per_frame": 250
+},
+"detection_interval": 1,
+"warmup_sec": 10.0,
+"assign_iou": 0.35,
+"recover_ttl_sec": 2.0
+}

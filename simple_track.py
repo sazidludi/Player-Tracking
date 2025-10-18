@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """
 Simple tracking script that actually works
 Usage: python simple_track.py --video videos/football_010147AM.mp4
