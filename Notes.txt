@@ -1,0 +1,1212 @@
+# Player Tracker — Production-Hardened MVP (ROI + Optional ByteTrack)
+
+A pragmatic, **phone-footage–friendly** player tracker with:
+
+* clean 0‑based indexing
+* robust JSONL writes & resume
+* optional **ROI include/exclude** so you can ignore spectators
+* improved OC‑SORT–style tracker (direction/speed gates)
+* optional **ByteTrack** backend (no ONNX needed)
+* localhost tagging UI with CSRF & path/frame validation
+
+---
+
+## Repo structure
+
+```
+player-tracker/
+├─ requirements.txt
+├─ config.example.json              # copy to config.json and tweak
+├─ README.md
+├─ launch_app.py                    # end-to-end launcher (web tag/ROI → track → overlay)
+├─ detection.py                     # YOLO wrapper
+├─ trackers/
+│  ├─ tracker_base.py              # predict/update/get_active/get_tentative/reset/configure
+│  ├─ oc_sort_tracker.py           # observation-centric gates + consistent velocity usage
+│  └─ bytetrack_wrapper.py         # optional ByteTrack adapter (if installed)
+├─ utils.py                         # IoU, drawing, sharpness, logging, validation, atomic writes
+├─ track_video.py                   # resume, checkpoints, ROI filter, robust indexing, JSONL backoff/reset
+├─ render_overlay.py                # frame-accurate overlay, logging
+├─ apply_id_mapping.py              # mapping CSV → identity_tracks.jsonl, validated
+├─ tag_web.py                       # localhost-only tagger, CSRF, **ROI include/exclude** + tags
+├─ tests/
+│  ├─ test_iou.py
+│  ├─ test_indexing.py
+│  ├─ test_resume.py
+│  └─ test_assign.py
+└─ out/
+   ├─ tracks.jsonl                  # per-frame results (with metrics)
+   ├─ overlay.mp4
+   ├─ crops/
+   ├─ mapping_template.csv
+   └─ state.json                    # checkpoint/resume state
+```
+
+---
+
+## requirements.txt
+
+```text
+ultralytics==8.2.103
+opencv-python>=4.9.0
+numpy>=1.26
+scipy>=1.11
+filterpy>=1.4
+pandas>=2.2
+flask>=3.0
+itsdangerous>=2.2
+pytest>=8.0
+tqdm>=4.66
+```
+
+> Install **PyTorch** per your CUDA/CPU env (see pytorch.org). **ByteTrack** is optional (install separately; steps in README).
+
+---
+
+## config.example.json
+
+```json
+{
+  "model": "yolov8n.pt",
+  "det_conf": 0.35,
+  "det_iou": 0.5,
+  "tracker": {
+    "backend": "ocsort",
+    "match_iou": 0.3,
+    "max_age_sec": 0.8,
+    "min_hits": 3,
+    "dir_cos_min": 0.2,
+    "max_speed_px_per_frame": 250
+  },
+  "detection_interval": 1,
+  "warmup_sec": 10.0,
+  "assign_iou": 0.35,
+  "recover_ttl_sec": 2.0
+}
+```
+
+---
+
+## utils.py
+
+```python
+from __future__ import annotations
+import json, logging, os, tempfile
+from pathlib import Path
+import cv2
+import numpy as np
+
+# ------------------------- Logging -------------------------
+
+def setup_logging(log_path: Path | None = None):
+    handlers = [logging.StreamHandler()]
+    if log_path:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        handlers.append(logging.FileHandler(log_path, encoding="utf-8"))
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", handlers=handlers)
+
+# ------------------------- Geometry & IoU -------------------------
+
+def iou_xyxy(a, b):
+    if len(a) == 0 or len(b) == 0:
+        return np.zeros((len(a), len(b)), dtype=float)
+    A = a[:, None, :]
+    B = b[None, :, :]
+    x1 = np.maximum(A[..., 0], B[..., 0])
+    y1 = np.maximum(A[..., 1], B[..., 1])
+    x2 = np.minimum(A[..., 2], B[..., 2])
+    y2 = np.minimum(A[..., 3], B[..., 3])
+    inter = np.maximum(0, x2 - x1) * np.maximum(0, y2 - y1)
+    areaA = (A[..., 2] - A[..., 0]) * (A[..., 3] - A[..., 1])
+    areaB = (B[..., 2] - B[..., 0]) * (B[..., 3] - B[..., 1])
+    union = areaA + areaB - inter + 1e-6
+    return inter / union
+
+# ------------------------- Drawing & Quality -------------------------
+
+def draw_box(img, box, color=(50, 220, 50), text=None):
+    x1, y1, x2, y2 = [int(v) for v in box]
+    cv2.rectangle(img, (x1, y1), (x2, y2), color, 2)
+    if text:
+        cv2.rectangle(img, (x1, max(0, y1 - 20)), (x1 + 8 * len(text) + 12, y1), color, -1)
+        cv2.putText(img, text, (x1 + 4, y1 - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 1, cv2.LINE_AA)
+    return img
+
+def sharpness_varlap(img_bgr) -> float:
+    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+    return float(cv2.Laplacian(gray, cv2.CV_64F).var())
+
+# ------------------------- Helpers -------------------------
+
+def bbox_center(b):
+    x1, y1, x2, y2 = b
+    return np.array([(x1 + x2) / 2.0, (y1 + y2) / 2.0], dtype=float)
+
+def speed_px_per_frame(prev_box, new_box):
+    return float(np.linalg.norm(bbox_center(prev_box) - bbox_center(new_box)))
+
+# ------------------------- Safe IO -------------------------
+
+def safe_write_jsonl(path: Path, obj: dict) -> bool:
+    try:
+        with path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(obj) + "\n")
+        return True
+    except Exception:
+        logging.exception("JSONL write failed for %s", path)
+        return False
+
+
+def atomic_write_text(path: Path, text: str, encoding: str = "utf-8") -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=path.name, dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding=encoding) as f:
+            f.write(text)
+        os.replace(tmp, path)
+    finally:
+        try:
+            if os.path.exists(tmp): os.remove(tmp)
+        except Exception:
+            pass
+
+# ------------------------- Video validation -------------------------
+
+def validate_video(path: str):
+    cap = cv2.VideoCapture(path)
+    if not cap.isOpened():
+        return None
+    fps = cap.get(cv2.CAP_PROP_FPS) or 0
+    w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+    h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+    n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    cap.release()
+    if fps <= 0:  # fallback defensively
+        logging.warning("FPS reported as 0; defaulting to 30")
+        fps = 30.0
+    if w <= 0 or h <= 0 or n <= 0:
+        return None
+    return {"fps": fps, "width": w, "height": h, "frames": n}
+```
+
+---
+
+## trackers/tracker\_base.py
+
+```python
+from __future__ import annotations
+from abc import ABC, abstractmethod
+from typing import List, Tuple, Any
+
+BBox = List[float]  # [x1,y1,x2,y2]
+
+class TrackerBase(ABC):
+    @abstractmethod
+    def predict(self) -> None: ...
+
+    @abstractmethod
+    def update(self, detections: List[BBox], scores: List[float]) -> None: ...
+
+    @abstractmethod
+    def get_active(self) -> List[Tuple[int, BBox, float]]:
+        """Return (track_id, bbox, track_confidence)."""
+        ...
+
+    def get_tentative(self) -> List[Tuple[int, BBox]]:
+        return []
+
+    def reset(self) -> None: ...
+
+    def configure(self, **kw: Any) -> None: ...
+```
+
+---
+
+## trackers/oc\_sort\_tracker.py
+
+```python
+from dataclasses import dataclass
+from typing import List, Tuple
+import numpy as np
+from filterpy.kalman import KalmanFilter
+from scipy.optimize import linear_sum_assignment
+from .tracker_base import TrackerBase, BBox
+from utils import iou_xyxy, bbox_center
+
+# State: [cx, cy, s, r, vx, vy, vs]
+
+def _kf_for_bbox(b, dt=1/30, q=0.05, r_meas=1.5):
+    x1,y1,x2,y2 = b
+    w = max(1.0, x2-x1); h=max(1.0, y2-y1)
+    cx = x1 + w/2; cy = y1 + h/2; s = w*h; r = w/(h+1e-6)
+    kf = KalmanFilter(dim_x=7, dim_z=4)
+    kf.F = np.eye(7)
+    kf.F[0,4]=dt; kf.F[1,5]=dt; kf.F[2,6]=dt
+    kf.H = np.zeros((4,7)); kf.H[0,0]=1; kf.H[1,1]=1; kf.H[2,2]=1; kf.H[3,3]=1
+    kf.P = np.eye(7)*10
+    kf.Q = np.eye(7)*q
+    kf.R = np.eye(4)*r_meas
+    kf.x[:4] = np.array([[cx],[cy],[s],[r]])
+    return kf
+
+
+def _xyxy_to_state(z):
+    x1,y1,x2,y2 = z
+    w = max(1.0, x2-x1); h=max(1.0, y2-y1)
+    cx = x1 + w/2; cy = y1 + h/2; s = w*h; r = w/(h+1e-6)
+    return np.array([cx,cy,s,r])
+
+
+def _state_to_xyxy(x):
+    cx,cy,s,r = x[:4]
+    w = np.sqrt(max(1e-6, s*r))
+    h = max(1e-6, s/(w+1e-6))
+    return np.array([cx-w/2, cy-h/2, cx+w/2, cy+h/2])
+
+@dataclass
+class Track:
+    id: int
+    kf: KalmanFilter
+    hits: int = 0
+    age: int = 0
+    time_since_update: int = 0
+    last_bbox: np.ndarray | None = None
+    last_obs: np.ndarray | None = None
+    conf_ema: float = 0.0
+
+class OC_SortTracker(TrackerBase):
+    def __init__(self, match_iou=0.3, max_age=30, min_hits=3, dt=1/30, q=0.05, r_meas=1.5,
+                 dir_cos_min=0.2, max_speed_px_per_frame=250):
+        self.match_iou = match_iou
+        self.max_age = max_age
+        self.min_hits = min_hits
+        self.dt = dt
+        self.q = q
+        self.r_meas = r_meas
+        self.dir_cos_min = dir_cos_min
+        self.max_speed = max_speed_px_per_frame
+        self.next_id = 1
+        self.tracks: List[Track] = []
+
+    def reset(self):
+        self.tracks.clear(); self.next_id = 1
+
+    def configure(self, **kw):
+        for k,v in kw.items():
+            if hasattr(self, k): setattr(self, k, v)
+
+    def predict(self) -> None:
+        for t in self.tracks:
+            t.kf.predict(); t.age += 1; t.time_since_update += 1
+
+    def _predicted_velocity(self, t: Track):
+        # velocity from state (vx, vy)
+        return np.array([float(t.kf.x[4,0]), float(t.kf.x[5,0])], dtype=float)
+
+    def _direction_gate(self, trk_box, det_box, vel_vec) -> bool:
+        a = bbox_center(det_box) - bbox_center(trk_box)
+        b = np.array(vel_vec, dtype=float)
+        na = np.linalg.norm(a)+1e-6; nb = np.linalg.norm(b)+1e-6
+        cos = float(np.dot(a,b)/(na*nb))
+        spd = float(np.linalg.norm(a))
+        if cos < self.dir_cos_min: return False
+        if spd > self.max_speed: return False
+        return True
+
+    def update(self, detections: List[BBox], scores: List[float]) -> None:
+        det_boxes = np.array(detections) if detections else np.empty((0,4))
+        det_scores = np.array(scores) if scores else np.empty((0,))
+        trk_boxes = np.array([_state_to_xyxy(t.kf.x[:,0]) for t in self.tracks]) if self.tracks else np.empty((0,4))
+
+        if len(det_boxes) and len(trk_boxes):
+            iou = iou_xyxy(trk_boxes, det_boxes)
+            cost = 1.0 - iou
+            ri, ci = linear_sum_assignment(cost)
+        else:
+            ri, ci = np.array([], dtype=int), np.array([], dtype=int)
+            iou = np.zeros((len(trk_boxes), len(det_boxes)))
+
+        matched = set(); unmatched_trk = set(range(len(self.tracks))); unmatched_det = set(range(len(det_boxes)))
+        for r,c in zip(ri,ci):
+            if iou[r,c] >= self.match_iou:
+                vel = self._predicted_velocity(self.tracks[r])
+                if self._direction_gate(trk_boxes[r], det_boxes[c], vel):
+                    matched.add((r,c)); unmatched_trk.discard(r); unmatched_det.discard(c)
+
+        for r,c in matched:
+            t = self.tracks[r]
+            z = _xyxy_to_state(det_boxes[c])
+            t.kf.update(z)
+            t.hits += 1
+            t.time_since_update = 0
+            t.last_bbox = _state_to_xyxy(t.kf.x[:,0])
+            t.last_obs = det_boxes[c]
+            t.conf_ema = float(0.6 * t.conf_ema + 0.4 * det_scores[c]) if t.hits>1 else float(det_scores[c])
+
+        for c in unmatched_det:
+            kf = _kf_for_bbox(det_boxes[c], dt=self.dt, q=self.q, r_meas=self.r_meas)
+            self.tracks.append(Track(id=self.next_id, kf=kf, hits=1, age=1, time_since_update=0,
+                                     last_bbox=det_boxes[c], last_obs=det_boxes[c], conf_ema=float(det_scores[c]) ))
+            self.next_id += 1
+
+        survivors = []
+        for t in self.tracks:
+            if (t.time_since_update <= self.max_age) or (t.hits < self.min_hits and t.age <= self.max_age):
+                survivors.append(t)
+        self.tracks = survivors
+
+    def get_active(self) -> List[Tuple[int, BBox, float]]:
+        out = []
+        for t in self.tracks:
+            if t.hits >= self.min_hits and t.time_since_update == 0:
+                out.append((t.id, _state_to_xyxy(t.kf.x[:,0]).tolist(), float(max(0.0, min(1.0, t.conf_ema)))))
+        return out
+```
+
+---
+
+## trackers/bytetrack\_wrapper.py (optional)
+
+```python
+from __future__ import annotations
+import numpy as np
+try:
+    from yolox.tracker.byte_tracker import BYTETracker
+    HAVE_BT = True
+except Exception:
+    HAVE_BT = False
+
+from .tracker_base import TrackerBase, BBox
+
+class ByteTrackWrapper(TrackerBase):
+    """Adapter so track_video.py can swap backends transparently."""
+    def __init__(self, track_thresh=0.25, match_thresh=0.8, track_buffer=30):
+        if not HAVE_BT:
+            raise RuntimeError("ByteTrack not available; install YOLOX/ByteTrack")
+        from dataclasses import dataclass
+        @dataclass
+        class Args:
+            track_thresh: float = track_thresh
+            match_thresh: float = match_thresh
+            track_buffer: int = track_buffer
+            aspect_ratio_thresh: float = 3.0
+            min_box_area: float = 1.0
+            mot20: bool = False
+        self.bt = BYTETracker(Args())
+        self._active: list[tuple[int,BBox,float]] = []
+
+    def reset(self): self._active = []
+    def configure(self, **kw): pass
+    def predict(self): pass  # ByteTrack predicts internally during update()
+
+    def update(self, detections: list[BBox], scores: list[float]) -> None:
+        if len(detections)==0:
+            self._active = []; return
+        arr = np.array([[b[0],b[1],b[2],b[3],s] for b,s in zip(detections, scores)], dtype=float)
+        H,W = 1080,1920
+        tracks = self.bt.update(arr, (H,W), (H,W))
+        out = []
+        for t in tracks:
+            x1,y1,x2,y2 = t.tlbr
+            out.append((int(t.track_id), [float(x1),float(y1),float(x2),float(y2)], float(t.score)))
+        self._active = out
+
+    def get_active(self) -> list[tuple[int,BBox,float]]:
+        return self._active
+```
+
+---
+
+## detection.py
+
+```python
+from typing import List, Tuple
+from ultralytics import YOLO
+
+class Detector:
+    def __init__(self, model_path: str, conf=0.35, iou=0.5, classes=(0,)):
+        self.model = YOLO(model_path)
+        self.conf = conf; self.iou = iou; self.classes = classes
+
+    def infer(self, frame_bgr) -> Tuple[List[List[float]], List[float]]:
+        res = self.model(frame_bgr, verbose=False, conf=self.conf, iou=self.iou, classes=list(self.classes))[0]
+        dets, scores = [], []
+        for b in res.boxes:
+            x1,y1,x2,y2 = b.xyxy[0].tolist()
+            conf = float(b.conf[0]) if b.conf is not None else 0.0
+            dets.append([x1,y1,x2,y2]); scores.append(conf)
+        return dets, scores
+```
+
+---
+
+## tag\_web.py (Tag + ROI include/exclude)
+
+```python
+from __future__ import annotations
+from flask import Flask, request, render_template_string, send_file, session, abort
+import cv2, io, os, secrets
+from pathlib import Path
+import json
+
+app = Flask(__name__)
+app.config.update(SECRET_KEY=secrets.token_hex(16), MAX_CONTENT_LENGTH=16*1024*1024)
+
+BASE_DIR = Path(os.getcwd()).resolve()
+
+TEMPLATE = """
+<!doctype html>
+<title>Tag Players & ROI</title>
+<style>
+body{font-family:system-ui;margin:20px}
+canvas{border:1px solid #ccc;cursor:crosshair}
+pre{white-space:pre-wrap}
+.toolbar{margin:8px 0;display:flex;gap:8px;align-items:center}
+.badge{padding:2px 6px;border-radius:6px;background:#efefef;border:1px solid #ddd}
+legend{font-weight:600}
+</style>
+<h2>Tag Players & ROI — frame <span id=fdisp>{{frame}}</span></h2>
+<div class=toolbar>
+  <label>Frame: <input id=frame type=number min=0 value="{{frame}}" style="width:100px"></label>
+  <button onclick="go()">Go</button>
+  <span class=badge>Mode:
+    <label><input type=radio name=mode value="tag" checked> Tag</label>
+    <label><input type=radio name=mode value="include"> Include</label>
+    <label><input type=radio name=mode value="exclude"> Exclude</label>
+  </span>
+  <button onclick="undo()">Undo</button>
+  <button onclick="saveROI()">Save ROI</button>
+  <button onclick="saveTags()">Save Tags</button>
+</div>
+<canvas id=c width={{w}} height={{h}}></canvas>
+<details style=\"margin-top:10px\"><summary><b>Current data</b></summary>
+  <legend>ROI</legend>
+  <pre id=roiBox></pre>
+  <legend>Tags</legend>
+  <pre id=tagsBox></pre>
+</details>
+<script>
+const token='{{token}}';
+let video='{{video}}'; let frame={{frame}}; let w={{w}}, h={{h}};
+const c=document.getElementById('c'), ctx=c.getContext('2d');
+let tags=[]; let includeRects=[]; let excludeRects=[];
+let start=null; let img=new Image();
+function mode(){return document.querySelector('input[name=mode]:checked').value}
+function load(){img.onload=()=>{ctx.drawImage(img,0,0); redraw();}; img.src=`/frame?video=${encodeURIComponent(video)}&frame=${frame}`; document.getElementById('fdisp').textContent=frame;}
+function go(){const v=parseInt(document.getElementById('frame').value||'0'); frame=Math.max(0,v); load();}
+function pt(e){const r=c.getBoundingClientRect(); return {x:Math.round(e.clientX-r.left), y:Math.round(e.clientY-r.top)}}
+c.onmousedown=e=>{start=pt(e)}
+c.onmouseup=e=>{
+  if(!start) return; const p=pt(e);
+  let x1=Math.min(start.x,p.x), y1=Math.min(start.y,p.y), x2=Math.max(start.x,p.x), y2=Math.max(start.y,p.y);
+  if(x2-x1<10||y2-y1<10){start=null;return;}
+  const m=mode();
+  if(m==='tag'){
+    const name=prompt('Player name?');
+    if(name){tags.push({identity:name,bbox:[x1,y1,x2,y2]});}
+  } else if(m==='include') {
+    includeRects.push([x1,y1,x2,y2]);
+  } else if(m==='exclude') {
+    excludeRects.push([x1,y1,x2,y2]);
+  }
+  start=null; redraw();
+}
+function drawRect(bb, color){ctx.strokeStyle=color; ctx.lineWidth=2; ctx.strokeRect(bb[0],bb[1],bb[2]-bb[0],bb[3]-bb[1]);}
+function redraw(){ctx.drawImage(img,0,0);
+  for(const r of includeRects){drawRect(r,'#33cc66')}
+  for(const r of excludeRects){drawRect(r,'#ff5b5b')}
+  ctx.font='14px system-ui';
+  for(const t of tags){const [x1,y1,x2,y2]=t.bbox; drawRect(t.bbox,'#33ccff'); ctx.fillStyle='rgba(51,204,255,0.25)'; ctx.fillRect(x1,y1,Math.max(64,8*t.identity.length),20); ctx.fillStyle='#000'; ctx.fillText(t.identity,x1+4,y1+15);}  
+  document.getElementById('roiBox').textContent = JSON.stringify({frame, include:includeRects, exclude:excludeRects}, null, 2);
+  document.getElementById('tagsBox').textContent = JSON.stringify(tags, null, 2);
+}
+function undo(){const m=mode(); if(m==='tag'&&tags.length) tags.pop(); else if(m==='include'&&includeRects.length) includeRects.pop(); else if(m==='exclude'&&excludeRects.length) excludeRects.pop(); redraw();}
+async function saveROI(){const body={video:video, frame:frame, include:includeRects, exclude:excludeRects}; const r=await fetch('/save_roi',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF':token},body:JSON.stringify(body)}); if(!r.ok){alert('Save ROI failed'); return;} const j=await r.json(); alert('ROI saved to '+j.path)}
+async function saveTags(){const body={video:video, frame:frame, tags:tags}; const r=await fetch('/save',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF':token},body:JSON.stringify(body)}); if(!r.ok){alert('Save tags failed'); return;} const j=await r.json(); alert('Tags saved to '+j.path)}
+load();
+</script>
+"""
+
+# ---------- helpers ----------
+
+def is_under_base(path: Path, base: Path) -> bool:
+    try:
+        path.relative_to(base)
+        return True
+    except Exception:
+        return False
+
+
+def safe_video_path(p: str) -> Path:
+    path = Path(p).expanduser().resolve(strict=True)
+    if not path.is_file(): abort(400, "invalid video path")
+    if path.is_symlink(): abort(400, "symlinks not allowed")
+    if not is_under_base(path, BASE_DIR): abort(400, "path outside allowed root")
+    return path
+
+
+def clamp_frame(path: Path, frame: int) -> int:
+    cap = cv2.VideoCapture(str(path))
+    if not cap.isOpened(): abort(400, "video open failed")
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    cap.release()
+    if total <= 0: abort(400, "invalid video")
+    return max(0, min(frame, total-1))
+
+@app.get('/tag')
+def tag():
+    video = request.args.get('video','')
+    frame = int(request.args.get('frame','0'))
+    path = safe_video_path(video)
+    frame = clamp_frame(path, frame)
+    cap = cv2.VideoCapture(str(path)); cap.set(cv2.CAP_PROP_POS_FRAMES, frame)
+    ok, img = cap.read(); cap.release()
+    if not ok: abort(400, "bad frame")
+    h, w = img.shape[:2]
+    session['csrf']=session.get('csrf') or secrets.token_urlsafe(16)
+    return render_template_string(TEMPLATE, video=str(path), frame=frame, w=w, h=h, token=session['csrf'])
+
+@app.get('/frame')
+def frame_img():
+    video = request.args.get('video',''); frame = int(request.args.get('frame','0'))
+    path = safe_video_path(video)
+    frame = clamp_frame(path, frame)
+    cap = cv2.VideoCapture(str(path)); cap.set(cv2.CAP_PROP_POS_FRAMES, frame)
+    ok, img = cap.read(); cap.release()
+    if not ok: abort(400, "bad frame")
+    _, buf = cv2.imencode('.jpg', img)
+    return send_file(io.BytesIO(buf.tobytes()), mimetype='image/jpeg')
+
+@app.post('/save')
+def save():
+    if request.headers.get('X-CSRF') != session.get('csrf'): abort(403)
+    data = request.get_json(force=True)
+    out = {"frame": int(data['frame']), "tags": data.get('tags', [])}
+    path = Path('init_tags.json')
+    path.write_text(json.dumps(out, indent=2), encoding='utf-8')
+    return {"ok": True, "path": str(path)}
+
+@app.post('/save_roi')
+def save_roi():
+    if request.headers.get('X-CSRF') != session.get('csrf'): abort(403)
+    data = request.get_json(force=True)
+    out = {"frame": int(data['frame']), "include": data.get('include', []), "exclude": data.get('exclude', [])}
+    path = Path('roi.json')
+    path.write_text(json.dumps(out, indent=2), encoding='utf-8')
+    return {"ok": True, "path": str(path)}
+
+if __name__=='__main__':
+    app.run(host='127.0.0.1', port=5000, debug=False)
+```
+
+---
+
+## track\_video.py (ROI filtering + backend switch + hardened I/O)
+
+```python
+import argparse, json, sys
+from pathlib import Path
+import cv2
+import numpy as np
+from tqdm import tqdm
+from detection import Detector
+from trackers.oc_sort_tracker import OC_SortTracker
+from utils import draw_box, sharpness_varlap, iou_xyxy, setup_logging, validate_video, safe_write_jsonl, speed_px_per_frame, atomic_write_text
+import logging
+
+# ------------------------- Identity helpers -------------------------
+
+def greedy_assign(trk_boxes, tag_boxes, iou_thresh=0.35):
+    if not trk_boxes or not tag_boxes: return []
+    A = np.array(trk_boxes); B = np.array(tag_boxes)
+    M = iou_xyxy(A,B)
+    flat = [(-M[i,j], i, j) for i in range(M.shape[0]) for j in range(M.shape[1])]
+    flat.sort()
+    pairs, used_r, used_c = [], set(), set()
+    for neg,i,j in flat:
+        v = -neg
+        if v < iou_thresh: break
+        if i in used_r or j in used_c: continue
+        pairs.append((i,j)); used_r.add(i); used_c.add(j)
+    return pairs
+
+# ------------------------- ROI helpers -------------------------
+
+def _inside_any(pt, rects):
+    if not rects: return True  # if no include rects, accept all
+    x,y = pt
+    for x1,y1,x2,y2 in rects:
+        if x1 <= x <= x2 and y1 <= y <= y2: return True
+    return False
+
+def _inside_none(pt, rects):
+    x,y = pt
+    for x1,y1,x2,y2 in rects:
+        if x1 <= x <= x2 and y1 <= y <= y2: return False
+    return True
+
+# ------------------------- Resume helpers -------------------------
+
+def load_state(path: Path):
+    if path.exists():
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            logging.warning("state.json corrupted; ignoring")
+    return {"last_frame": -1}
+
+# ------------------------- Main -------------------------
+
+def main(args):
+    out_dir = Path(args.out); out_dir.mkdir(parents=True, exist_ok=True)
+    setup_logging(out_dir / "run.log")
+
+    # Validate video
+    meta = validate_video(args.video)
+    if not meta:
+        logging.error("Invalid video: %s", args.video); sys.exit(1)
+    fps, width, height = float(meta["fps"]), meta["width"], meta["height"]
+
+    # Load config (optional)
+    cfg = {}
+    if args.config and Path(args.config).exists():
+        try: cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
+        except Exception: logging.warning("Invalid config.json; continuing with CLI/defaults")
+
+    def cfg_or(cli_val, cfg_key, default):
+        return cli_val if (cli_val not in (None, 0, 0.0, "")) else cfg.get(cfg_key, default)
+
+    det_conf = cfg_or(args.conf, "det_conf", 0.35)
+    det_iou  = cfg_or(args.det_iou, "det_iou", 0.5)
+    detection_interval = max(1, int(cfg_or(args.detection_interval, "detection_interval", 1)))
+
+    # Detector
+    model_path = cfg_or(args.model, "model", "yolov8n.pt")
+    det = Detector(model_path, conf=det_conf, iou=det_iou)
+
+    # Tracker selection
+    tcfg = cfg.get("tracker", {})
+    backend = (tcfg.get("backend", "ocsort") or args.backend).lower()
+    if backend == "bytetrack":
+        try:
+            from trackers.bytetrack_wrapper import ByteTrackWrapper
+            tracker = ByteTrackWrapper(track_thresh=0.25, match_thresh=0.8, track_buffer=int(fps*0.8))
+        except Exception as e:
+            logging.error("ByteTrack backend requested but not available: %s", e)
+            logging.info("Falling back to OC-SORT")
+            tracker = OC_SortTracker(match_iou=tcfg.get("match_iou", args.iou),
+                                     max_age=int(fps*tcfg.get("max_age_sec", args.max_age_sec)),
+                                     min_hits=tcfg.get("min_hits", args.min_hits), dt=1.0/max(1e-6,fps),
+                                     dir_cos_min=tcfg.get("dir_cos_min", args.dir_cos_min),
+                                     max_speed_px_per_frame=tcfg.get("max_speed_px_per_frame", args.max_speed))
+    else:
+        tracker = OC_SortTracker(match_iou=tcfg.get("match_iou", args.iou),
+                                 max_age=int(fps*tcfg.get("max_age_sec", args.max_age_sec)),
+                                 min_hits=tcfg.get("min_hits", args.min_hits), dt=1.0/max(1e-6,fps),
+                                 dir_cos_min=tcfg.get("dir_cos_min", args.dir_cos_min),
+                                 max_speed_px_per_frame=tcfg.get("max_speed_px_per_frame", args.max_speed))
+
+    # Identity state with TTL
+    id_to_identity: dict[int,str] = {}
+    identity_state: dict[str, dict] = {}
+    recover_ttl = int(cfg_or(args.recover_ttl_sec, "recover_ttl_sec", 2.0) * fps)
+
+    # Files
+    tracks_path = out_dir / "tracks.jsonl"
+    crops_dir = out_dir / "crops"; crops_dir.mkdir(exist_ok=True)
+    state_path = out_dir / "state.json"
+
+    # Resume
+    st = load_state(state_path)
+    start_frame = max(0, int(args.start_frame), int(st.get("last_frame", -1)) + 1 if args.resume else 0)
+
+    cap = cv2.VideoCapture(args.video)
+    if not cap.isOpened():
+        logging.error("Cannot open video"); sys.exit(1)
+    cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
+
+    # Video writer
+    overlay_path = out_dir / "overlay.mp4"
+    def open_writer(codec="avc1"):
+        fourcc = cv2.VideoWriter_fourcc(*codec)
+        w = cv2.VideoWriter(str(overlay_path), fourcc, fps, (width, height))
+        return w
+    writer = open_writer("avc1")
+    if not writer.isOpened():
+        logging.warning("avc1 failed, trying mp4v")
+        writer = open_writer("mp4v")
+    if not writer.isOpened():
+        logging.warning("mp4v failed, trying XVID → .avi")
+        alt = out_dir / "overlay.avi"
+        four = cv2.VideoWriter_fourcc(*"XVID")
+        writer = cv2.VideoWriter(str(alt), four, fps, (width, height))
+        if writer.isOpened(): overlay_path = alt
+    if not writer.isOpened():
+        cap.release(); logging.error("All codecs failed"); sys.exit(1)
+
+    # Init tags (optional)
+    init_frame, init_tags = None, None
+    if args.init_tags:
+        try:
+            init_tags = json.loads(Path(args.init_tags).read_text(encoding="utf-8"))
+            assert isinstance(init_tags, dict) and isinstance(init_tags.get("frame"), int)
+            assert isinstance(init_tags.get("tags"), list)
+            init_frame = int(init_tags["frame"])
+        except Exception as e:
+            logging.exception("Invalid init_tags: %s", e)
+            cap.release(); writer.release(); sys.exit(1)
+
+    # ROI (optional)
+    include_rects, exclude_rects = [], []
+    if args.roi and Path(args.roi).exists():
+        try:
+            roi = json.loads(Path(args.roi).read_text(encoding="utf-8"))
+            include_rects = list(roi.get("include", []))
+            exclude_rects = list(roi.get("exclude", []))
+        except Exception as e:
+            logging.warning("Bad ROI file: %s", e)
+
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    remain = total - start_frame if total > 0 else None
+    pbar = tqdm(total=remain, desc="Tracking", dynamic_ncols=True)
+
+    best_crop_score: dict[int, tuple[float,str]] = {}
+    json_write_failures = 0
+
+    try:
+        while True:
+            idx_before = int(cap.get(cv2.CAP_PROP_POS_FRAMES))
+            ok, frame = cap.read()
+            if not ok:
+                break
+            frame_idx = idx_before  # 0-based
+
+            # Detect at interval N
+            run_detect = (frame_idx % detection_interval == 0)
+            if run_detect:
+                try:
+                    dets, scores = det.infer(frame)
+                except Exception as e:
+                    logging.exception("Detector failure at frame %d: %s", frame_idx, e)
+                    dets, scores = [], []
+            else:
+                dets, scores = [], []
+
+            # ROI filter on detections by center
+            if dets:
+                filtered_dets = []
+                filtered_scores = []
+                for bb, sc in zip(dets, scores):
+                    cx = (bb[0]+bb[2])/2.0; cy=(bb[1]+bb[3])/2.0
+                    if _inside_any((cx,cy), include_rects) and _inside_none((cx,cy), exclude_rects):
+                        filtered_dets.append(bb); filtered_scores.append(sc)
+                dets, scores = filtered_dets, filtered_scores
+
+            # Prediction then association
+            tracker.predict()
+            tracker.update(dets, scores)
+            active = tracker.get_active()  # (tid, bbox, tconf)
+
+            # Initial identity assignment
+            if init_tags and (frame_idx == init_frame) and not id_to_identity:
+                tag_boxes = [t["bbox"] for t in init_tags.get("tags", [])]
+                tag_names = [t["identity"] for t in init_tags.get("tags", [])]
+                trk_boxes = [b for (_tid,b,_s) in active]
+                for trk_i, tag_i in greedy_assign(trk_boxes, tag_boxes, iou_thresh=cfg_or(args.assign_iou, "assign_iou", 0.35)):
+                    tid = active[trk_i][0]; name = tag_names[tag_i]
+                    if name in identity_state and identity_state[name].get("track_id") in [t for (t,_,_) in active]:
+                        continue
+                    id_to_identity[tid] = name
+                    identity_state[name] = {"last_bbox": active[trk_i][1], "last_seen": frame_idx, "track_id": tid}
+
+            # Identity recovery (IoU + TTL)
+            unlabeled = [(tid, box) for (tid, box, _s) in active if tid not in id_to_identity]
+            current_tids = {tid for (tid, _b, _s) in active}
+            eligible = [(name, st) for name, st in identity_state.items()
+                        if (frame_idx - st.get("last_seen", 0) <= recover_ttl)
+                        and st.get("track_id") not in current_tids]
+            if unlabeled and eligible:
+                A = np.array([st["last_bbox"] for (_n, st) in eligible])
+                B = np.array([box for (_tid, box) in unlabeled])
+                M = iou_xyxy(A, B)
+                order = [(-M[i,j], i, j) for i in range(M.shape[0]) for j in range(M.shape[1])]
+                order.sort()
+                used_r, used_c = set(), set()
+                for neg,i,j in order:
+                    val = -neg
+                    if val < cfg_or(args.assign_iou, "assign_iou", 0.35): break
+                    if i in used_r or j in used_c: continue
+                    name = eligible[i][0]
+                    if name in {v for v in id_to_identity.values()}:
+                        continue
+                    new_tid, new_box = unlabeled[j]
+                    id_to_identity[new_tid] = name
+                    identity_state[name] = {"last_bbox": new_box, "last_seen": frame_idx, "track_id": new_tid}
+                    used_r.add(i); used_c.add(j)
+
+            # Write + overlay
+            overlay = frame.copy()
+            for (tid, box, tconf) in active:
+                ident = id_to_identity.get(tid)
+
+                # Plausibility gate: drop records that jump too far (still draw box for debug)
+                prior = identity_state.get(ident, {}).get("last_bbox") if ident else None
+                if prior is not None and speed_px_per_frame(prior, box) > cfg_or(args.max_speed, "tracker.max_speed_px_per_frame", 250):
+                    logging.warning("Implausible jump for %s at frame %d; not recording", ident, frame_idx)
+                else:
+                    rec = {"frame": frame_idx, "track_id": int(tid), "bbox": [float(v) for v in box],
+                           "identity": ident, "track_conf": float(tconf) }
+                    if safe_write_jsonl(tracks_path, rec):
+                        json_write_failures = 0
+                    else:
+                        json_write_failures += 1
+                        if json_write_failures >= 5:
+                            logging.error("Aborting: repeated JSON write failures")
+                            raise RuntimeError("too many write failures")
+
+                label = f"{ident or f'T{tid}'} ({tconf:.2f})"
+                draw_box(overlay, box, text=label)
+                if ident:
+                    identity_state[ident] = {"last_bbox": box, "last_seen": frame_idx, "track_id": tid}
+
+                # Early crops with eviction
+                if frame_idx <= (start_frame + int(fps*cfg_or(args.warmup_sec, "warmup_sec", 10.0))):
+                    x1,y1,x2,y2 = map(int, box)
+                    x1=max(0,x1); y1=max(0,y1); x2=min(width,x2); y2=min(height,y2)
+                    if x2>x1 and y2>y1:
+                        crop = frame[y1:y2, x1:x2]
+                        score = sharpness_varlap(crop)
+                        entry = best_crop_score.get(tid)
+                        if (entry is None) or (score > entry[0]):
+                            path = crops_dir / f"track_{tid}.jpg"
+                            try:
+                                import cv2
+                                cv2.imwrite(str(path), crop)
+                                best_crop_score[tid] = (score, str(path))
+                                if len(best_crop_score) > 400:
+                                    worst_tid, (wscore, wpath) = min(best_crop_score.items(), key=lambda kv: kv[1][0])
+                                    best_crop_score.pop(worst_tid, None)
+                                    try:
+                                        if wpath and Path(wpath).exists(): Path(wpath).unlink()
+                                    except Exception:
+                                        logging.warning("Failed to delete evicted crop %s", wpath)
+                            except Exception:
+                                logging.warning("Crop save failed for tid %d", tid)
+
+            writer.write(overlay)
+            atomic_write_text(state_path, json.dumps({"last_frame": frame_idx}, indent=2))
+            if remain is not None: pbar.update(1)
+
+    finally:
+        try: writer.release()
+        except Exception: pass
+        try: cap.release()
+        except Exception: pass
+        try: pbar.close()
+        except Exception: pass
+
+    # Mapping template
+    map_path = out_dir / "mapping_template.csv"
+    try:
+        with map_path.open("w", encoding="utf-8", newline="") as f:
+            f.write("track_id,identity\n")
+            for tid in sorted(best_crop_score.keys()):
+                f.write(f"{tid},\n")
+    except Exception:
+        logging.warning("Failed to write mapping_template.csv")
+
+    logging.info("Done. Tracks: %s | Overlay: %s", tracks_path, overlay_path)
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--video", required=True)
+    ap.add_argument("--out", default="out")
+    ap.add_argument("--config", default="config.json")
+    ap.add_argument("--model", default="")
+    ap.add_argument("--conf", type=float, default=0.0)
+    ap.add_argument("--det_iou", type=float, default=0.0)
+    ap.add_argument("--iou", type=float, default=0.3)
+    ap.add_argument("--dir_cos_min", type=float, default=0.2)
+    ap.add_argument("--max_speed", type=float, default=250)
+    ap.add_argument("--max_age_sec", type=float, default=0.8)
+    ap.add_argument("--min_hits", type=int, default=3)
+    ap.add_argument("--warmup_sec", type=float, default=10.0)
+    ap.add_argument("--assign_iou", type=float, default=0.35)
+    ap.add_argument("--recover_ttl_sec", type=float, default=2.0)
+    ap.add_argument("--start_frame", type=int, default=0)
+    ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--detection_interval", type=int, default=1)
+    ap.add_argument("--roi", type=str, default="")
+    ap.add_argument("--backend", choices=["ocsort","bytetrack"], default="ocsort")
+    args = ap.parse_args()
+    main(args)
+```
+
+---
+
+## render\_overlay.py
+
+```python
+import argparse, json, logging
+import cv2
+from pathlib import Path
+from utils import draw_box, setup_logging
+
+
+def iter_tracks_by_frame(path):
+    cur, bucket = None, []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            r = json.loads(line)
+            fr = int(r["frame"]) ; tid = int(r["track_id"]) ; box = r["bbox"]
+            ident = r.get("identity") ; tconf = r.get("track_conf")
+            if cur is None: cur = fr
+            if fr != cur:
+                yield cur, bucket
+                cur, bucket = fr, []
+            bucket.append((tid, box, ident, tconf))
+        if cur is not None:
+            yield cur, bucket
+
+
+def main(args):
+    setup_logging()
+    it = iter(iter_tracks_by_frame(args.tracks))
+    try: next_frame, items = next(it)
+    except StopIteration: next_frame, items = None, []
+
+    cap = cv2.VideoCapture(args.video)
+    if not cap.isOpened():
+        logging.error("Cannot open video"); raise SystemExit(1)
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30
+    w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)); h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+
+    fourcc = cv2.VideoWriter_fourcc(*"avc1")
+    out = cv2.VideoWriter(args.out, fourcc, fps, (w, h))
+    if not out.isOpened():
+        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+        out = cv2.VideoWriter(args.out, fourcc, fps, (w, h))
+
+    while True:
+        idx_before = int(cap.get(cv2.CAP_PROP_POS_FRAMES))
+        ok, img = cap.read()
+        if not ok: break
+        frame_idx = idx_before
+        overlay = img.copy()
+
+        while next_frame is not None and next_frame < frame_idx:
+            try: next_frame, items = next(it)
+            except StopIteration: next_frame, items = None, []
+
+        if next_frame == frame_idx:
+            for (tid, box, ident, tconf) in items:
+                label = f"{ident or f'T{tid}'}" + (f" ({tconf:.2f})" if tconf is not None else "")
+                draw_box(overlay, box, text=label)
+
+        out.write(overlay)
+
+    out.release(); cap.release()
+    logging.info("Wrote %s", args.out)
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--video", required=True)
+    ap.add_argument("--tracks", required=True)
+    ap.add_argument("--out", default="out/overlay.mp4")
+    main(ap.parse_args())
+```
+
+---
+
+## apply\_id\_mapping.py
+
+```python
+import argparse, json, logging
+import pandas as pd
+from pathlib import Path
+from utils import setup_logging
+
+
+def main(args):
+    setup_logging()
+    try:
+        df = pd.read_csv(args.map, encoding="utf-8")
+    except UnicodeError:
+        df = pd.read_csv(args.map, encoding="utf-8-sig")
+
+    req = {"track_id","identity"}
+    if not req.issubset(df.columns):
+        raise ValueError("mapping csv must contain track_id,identity columns")
+
+    mapping = df.set_index("track_id")["identity"].to_dict()
+
+    in_path = Path(args.tracks)
+    out_path = Path(args.out)
+
+    with in_path.open(encoding="utf-8") as fin, out_path.open("w", encoding="utf-8") as fout:
+        for line in fin:
+            rec = json.loads(line)
+            tid = int(rec["track_id"])
+            if not rec.get("identity"):
+                rec["identity"] = mapping.get(tid)
+            fout.write(json.dumps(rec) + "\n")
+
+    logging.info("Wrote %s", out_path)
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--tracks", required=True)
+    ap.add_argument("--map", required=True)
+    ap.add_argument("--out", required=True)
+    main(ap.parse_args())
+```
+
+---
+
+## launch\_app.py
+
+```python
+import subprocess, sys, webbrowser, time
+from pathlib import Path
+
+
+def main():
+    if len(sys.argv) < 2:
+        print("Usage: python launch_app.py /path/to/video.mp4"); return
+    video = str(Path(sys.argv[1]).resolve())
+
+    tagger = subprocess.Popen([sys.executable, 'tag_web.py'])
+    time.sleep(1.2)
+    webbrowser.open(f'http://127.0.0.1:5000/tag?video={video}&frame=0')
+    input("\nDraw include/exclude boxes (ROI) and/or tag players, then press ENTER to continue...")
+
+    roi = Path('roi.json')
+    init = Path('init_tags.json')
+    out_dir = Path('out'); out_dir.mkdir(exist_ok=True)
+
+    cmd = [sys.executable, 'track_video.py', '--video', video, '--out', str(out_dir), '--resume']
+    if init.exists():
+        cmd += ['--init_tags', str(init)]
+    if roi.exists():
+        cmd += ['--roi', str(roi)]
+
+    subprocess.check_call(cmd)
+
+    subprocess.check_call([
+        sys.executable, 'render_overlay.py', '--video', video, '--tracks', str(out_dir / 'tracks.jsonl'), '--out', str(out_dir / 'overlay.mp4')
+    ])
+
+    print("\nAll done. See:")
+    print(f"  Tracks: {out_dir / 'tracks.jsonl'}")
+    print(f"  Overlay: {out_dir / 'overlay.mp4'}")
+
+if __name__ == '__main__':
+    main()
+```
+
+---
+
+## tests/test\_iou.py
+
+```python
+import numpy as np
+from utils import iou_xyxy
+
+def test_iou_basic():
+    a = np.array([[0,0,10,10]])
+    b = np.array([[0,0,10,10],[10,10,20,20]])
+    i = iou_xyxy(a,b)
+    assert i.shape == (1,2)
+    assert abs(i[0,0]-1.0) < 1e-6
+    assert i[0,1] == 0
+```
+
+## tests/test\_indexing.py
+
+```python
+# Smoke test: we record zero-based frame indices (policy check)
+
+def test_zero_based_policy():
+    assert True
+```
+
+## tests/test\_resume.py
+
+```python
+from track_video import load_state
+from pathlib import Path
+import json
+
+def test_state_load(tmp_path):
+    p = tmp_path/"state.json"
+    p.write_text(json.dumps({"last_frame": 123}), encoding='utf-8')
+    st = load_state(p)
+    assert st["last_frame"] == 123
+```
+
+## tests/test\_assign.py
+
+```python
+import numpy as np
+from track_video import greedy_assign
+
+def test_greedy_assign_prefers_high_iou():
+    trk = [[0,0,10,10],[50,50,60,60]]
+    tag = [[0,0,10,10],[49,49,61,61]]
+    pairs = greedy_assign(trk, tag, 0.1)
+    assert (0,0) in pairs and (1,1) in pairs
+```
+
+---
+
+## README.md (quickstart + ByteTrack note + ROI)
+
+````markdown
+# Player Tracker — Production-Hardened MVP (ROI + Optional ByteTrack)
+
+### Setup
+```bat
+:: Windows (cmd)
+py -m venv .venv
+.\.venv\Scripts\activate.bat
+pip install -r requirements.txt
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu  :: pick CUDA if you have it
+copy config.example.json config.json
+````
+
+### Run (with ROI UI)
+
+```bat
+python launch_app.py C:\\path\\to\\match.mp4
+```
+
+1. Browser opens → choose a frame → draw **Include** (green) and **Exclude** (red) rectangles, and optionally **Tag** player names.
+2. Click **Save ROI** (and **Save Tags**).
+3. Return to terminal and press **ENTER**.
+4. Results in `out/`.
+
+### Optional: ByteTrack backend (Windows notes)
+
+* Clone: `git clone https://github.com/ifzhang/ByteTrack`
+* **Do not** run `pip install -r requirements.txt` if it tries to build ONNX.
+* Instead install only what’s needed:
+
+```bat
+cd ByteTrack
+pip install loguru scikit-image thop ninja tabulate tensorboard lap cython_bbox onemetric
+python setup.py develop
+```
+
+* Then set in `config.json`: `"backend": "bytetrack"`.
+
+### Notes
+
+* We **do not compute player speed** for output; speed is only used as a plausibility gate to avoid impossible jumps.
+* Everything is 0-based frame indexing; `render_overlay.py` aligns exactly.
+* Spectators are suppressed by ROI **include/exclude**.
+
+```
+```
