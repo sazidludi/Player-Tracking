@@ -1,5 +1,5 @@
 ````markdown
-# Player Tracker — Production-Hardened MVP (ROI + Optional ByteTrack)
+
 
 ### Setup
 ```bat
@@ -22,7 +22,7 @@ python launch_app.py C:\\path\\to\\match.mp4
 3. Return to terminal and press **ENTER**.
 4. Results in `out/`.
 
-### Optional: ByteTrack backend (Windows notes)
+### ByteTrack ( as of now its optional but in future it can help with occulusions)
 
 * Clone: `git clone https://github.com/ifzhang/ByteTrack`
 * **Do not** run `pip install -r requirements.txt` if it tries to build ONNX.
@@ -38,7 +38,7 @@ python setup.py develop
 
 ### Notes
 
-* We **do not compute player speed** for output; speed is only used as a plausibility gate to avoid impossible jumps.
+* We **do not compute player speed** for output; speed is only used as a plausibility gate to avoid impossible jumps. This is a future feature but it will be based on pixels as field lengths differ from team to team
 * Everything is 0-based frame indexing; `render_overlay.py` aligns exactly.
 * Spectators are suppressed by ROI **include/exclude**.
 
